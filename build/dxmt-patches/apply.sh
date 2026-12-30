@@ -13,9 +13,19 @@ set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 S="$R/dxmt"
 # The pinned DXMT commit already holds every patch in this folder (its .madeira-patches file says so).
-if [ "${1:-}" != --revert ] && [ -f "$S/.madeira-patches" ]; then echo "dxmt-patches: in the pinned commit"; exit 0; fi
+# Patches numbered above PINNED_LAST were written after that commit, so they are still applied to it.
+PINNED_LAST=0114
 shopt -s nullglob
 patches=("$R"/build/dxmt-patches/*.patch)
+if [ "${1:-}" != --revert ] && [ -f "$S/.madeira-patches" ]; then
+    newer=()
+    for p in "${patches[@]}"; do
+        n="$(basename "$p")"
+        if [[ "${n%%-*}" > "$PINNED_LAST" ]]; then newer+=("$p"); fi
+    done
+    if [ ${#newer[@]} -eq 0 ]; then echo "dxmt-patches: in the pinned commit"; exit 0; fi
+    patches=("${newer[@]}")
+fi
 # Nothing to do without patches (and bash 3.2 under set -u rejects "${patches[@]}" when empty).
 [ ${#patches[@]} -gt 0 ] || exit 0
 if [ "${1:-}" = --revert ]; then

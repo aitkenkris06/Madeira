@@ -1,0 +1,79 @@
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 03f114bf..be5d0c5c 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -25,6 +25,10 @@
+ #include "wsi_platform_win32.hpp"
+ #include "wsi_window.hpp"
+ #include "dxmt_info.hpp"
++#ifdef __arm64ec__
++/* d3d11-x64-entry: the header madeira_d3d12 and DXMT's DXGI factory use for their x64 entries. */
++#include "../../../madeira-d3d12/src/pe/madeira_graphics_entry.h"
++#endif
+ #include "dxmt_presenter.hpp"
+ #include <atomic>
+ #include <cfloat>
+@@ -274,6 +278,37 @@ public:
+       EnterFullscreenMode(nullptr);
+   };
+ 
++  /* d3d11-x64-entry. The class's table names the hookable methods by their address in this DLL's executable pool copy.
++   * The emulator never runs x64 code there: it goes back to the loader's PE view, so an overlay's inline patch written
++   * through the table (Social Club, GTA V Legacy) is accepted and never runs. With env.MADEIRA_X64_GRAPHICS_ENTRY = 1
++   * the chain gets a copy of the table whose hookable methods are the same x64 entries at their PE address, as
++   * madeira_d3d12's chain and the DXGI factory do. One table for every chain, so a program that patches the slots of a
++   * throwaway chain still reaches the game's own. */
++  void InitializeEntries() {
++#ifdef __arm64ec__
++    if (!mad_x64_graphics_entry_enabled())
++      return;
++    static void *table[kEntryHeader + kEntrySlots];
++    static std::once_flag once;
++    void *com_object = static_cast<IDXGISwapChain4 *>(this);
++    std::call_once(once, [&] {
++      /* Present, SetFullscreenState, ResizeBuffers, ResizeTarget, Present1, ResizeBuffers1 */
++      static constexpr unsigned hookable[] = {8, 10, 13, 14, 22, 39};
++      void **original;
++      __builtin_memcpy(&original, com_object, sizeof(original));
++      for (unsigned i = 0; i < kEntryHeader + kEntrySlots; i++)
++        table[i] = original[int(i) - int(kEntryHeader)];
++      void *before = original[8];
++      for (unsigned slot : hookable)
++        table[kEntryHeader + slot] = mad_x64_graphics_entry_pe(original[slot], &__ImageBase);
++      WARN("[graphics-entry] D3D11 x64 patchable Present=", table[kEntryHeader + 8], " (was ", before,
++           ") Present1=", table[kEntryHeader + 22], " ResizeBuffers=", table[kEntryHeader + 13]);
++    });
++    void **replacement = table + kEntryHeader;
++    __builtin_memcpy(com_object, &replacement, sizeof(replacement));
++#endif
++  }
++
+   ~MTLD3D11SwapChain() {
+     NoteRottrSwapChain(this, nullptr, 0, 0);
+     device_context_->WaitUntilGPUIdle();
+@@ -1501,6 +1536,9 @@ public:
+   }
+ 
+ private:
++  /* d3d11-x64-entry: IDXGISwapChain4's 41 methods and the two destructor slots, after the ABI's two header words. */
++  static constexpr unsigned kEntryHeader = 2, kEntrySlots = 43;
++
+   bool LayerSupportEDR() {
+     WMTEDRValue edr_value;
+     MetalLayer_getEDRValue(layer_weak_, &edr_value);
+@@ -1619,6 +1657,7 @@ CreateSwapChain(
+         swap->Release();
+         return initial;
+       }
++      swap->InitializeEntries();
+       *ppSwapChain = swap;
+       return S_OK;
+     } else {
+@@ -1633,6 +1672,7 @@ CreateSwapChain(
+     swap->Release();
+     return initial;
+   }
++  swap->InitializeEntries();
+   *ppSwapChain = swap;
+   return S_OK;
+ };
