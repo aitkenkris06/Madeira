@@ -381,6 +381,13 @@ struct XodusState {
 
 static STATE: OnceLock<XodusState> = OnceLock::new();
 
+/// xbox-game-licence: the package of the game that was started last (None: not known from its folder) and the player's market.
+static LAUNCHED: Mutex<Option<(Option<String>, String)>> = Mutex::new(None);
+
+fn note_launched(content_id: Option<String>, market: &str) {
+    *LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some((content_id, market.to_string()));
+}
+
 /// Gets this device's Xbox credentials if they are missing (first sign-in, or after a sign-out).
 /// Xodus panics when the network or the server fails here, and a panic that leaves an
 /// `extern "C"` function closes the app: it is caught and reported instead.
@@ -2143,6 +2150,7 @@ pub extern "C" fn madeira_xodus_prepare_launch(
     };
     let dir = PathBuf::from(dir);
     let mkt = cstr_opt(market).unwrap_or_else(|| "US".to_string());
+    note_launched(None, &mkt);
     // Leftovers of an earlier session first.
     if let Err(e) = relock_dir(&dir) {
         set_err(error, e);
@@ -2181,6 +2189,7 @@ pub extern "C" fn madeira_xodus_prepare_launch(
         let key = launch_content_key(st, &content_id, &mkt)
             .await
             .map_err(|e| format!("Xbox licence check failed: {e}"))?;
+        note_launched(Some(content_id), &mkt);
 
         // The marker lists every copy before it is written, so a crash part-way
         // still leaves a list for relock_dir.
@@ -2898,6 +2907,88 @@ async fn store_licence_token(client: &reqwest::Client, tokens: &TokenManager, as
     Err("no licence token".to_string())
 }
 
+/// xbox-game-licence: what XStoreQueryGameLicenseAsync tells a game about its own licence.
+#[derive(Debug, PartialEq)]
+struct GameLicence {
+    active: bool,
+    trial: bool,
+    sku: String,
+}
+
+impl GameLicence {
+    fn reply(&self) -> String {
+        format!("OK {} {} {}\n", self.active as u8, self.trial as u8, self.sku)
+    }
+}
+
+/// The catalog's SKU for the package `content_id`, and whether it is a trial. An error when the package comes with both a
+/// trial and a full SKU: Microsoft's yes is for the package, so it would not say which of the two the player has.
+fn sku_of_package(product: &str, content_id: &str, catalog: &serde_json::Value) -> Result<(String, bool), String> {
+    let skus: Vec<(&str, bool)> = catalog
+        .pointer("/Products/0/DisplaySkuAvailabilities")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("Sku"))
+        .filter(|sku| {
+            sku.pointer("/Properties/Packages").and_then(|v| v.as_array()).is_some_and(|packages| {
+                packages.iter().any(|p| {
+                    p.get("ContentId").and_then(|v| v.as_str()).is_some_and(|id| id.eq_ignore_ascii_case(content_id))
+                })
+            })
+        })
+        .filter_map(|sku| {
+            let id = sku.get("SkuId")?.as_str()?;
+            let trial = sku.pointer("/Properties/IsTrial").and_then(|v| v.as_bool()).unwrap_or(false);
+            (id.len() == 4 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then_some((id, trial))
+        })
+        .collect();
+    let (sku, trial) = *skus.first().ok_or("the catalog has no SKU for the installed package")?;
+    if skus.iter().any(|(_, t)| *t != trial) {
+        return Err("the installed package is both a trial and a full game".to_string());
+    }
+    Ok((format!("{product}/{sku}"), trial))
+}
+
+/// Whether the player may play the game that was started: Microsoft's licensing service is asked, with the player's own
+/// sign-in, for the licence of the installed package, as at every start. Its yes and its no both reach the game; when it
+/// does not answer, the game gets an error. Nothing is kept or made up here.
+async fn store_game_licence(client: &reqwest::Client, tokens: &TokenManager, product: &str) -> Result<GameLicence, String> {
+    let launched = LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (content_id, market) = launched.ok_or("no Xbox game was started")?;
+    let content_id = match content_id {
+        Some(id) => id,
+        None => resolve_content_id(client, product, &market).await?,
+    };
+    let (device, player, ticket_reference) = licensing_tickets(client, tokens).await?;
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        xodus::licensing::content::get_license_content(client, device, player, ticket_reference, content_id.clone(), market.clone()),
+    )
+    .await
+    .map_err(|_| "Microsoft's licensing service took too long".to_string())?;
+    match answer {
+        Ok(_) => {}
+        Err(xodus::licensing::content::LicenseContentError::NotEntitled { .. }) => {
+            return Ok(GameLicence { active: false, trial: false, sku: product.to_string() });
+        }
+        Err(_) => return Err("Microsoft's licensing service gave no answer".to_string()),
+    }
+    let market = if market.len() == 2 && market.bytes().all(|b| b.is_ascii_alphabetic()) { market.as_str() } else { "US" };
+    let catalog: serde_json::Value = client
+        .get(format!("https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={product}&market={market}&languages=en-US,neutral"))
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .and_then(|answer| answer.error_for_status())
+        .map_err(|_| "the Store's catalog could not be read".to_string())?
+        .json()
+        .await
+        .map_err(|_| "the Store's catalog could not be read".to_string())?;
+    let (sku, trial) = sku_of_package(product, &content_id, &catalog)?;
+    Ok(GameLicence { active: true, trial, sku })
+}
+
 /// Those of `products` that the Store's public catalog knows, in the same order.
 async fn listed_products(client: &reqwest::Client, products: &[String]) -> Result<Vec<String>, String> {
     let url = format!(
@@ -3100,6 +3191,27 @@ async fn handle_tcp_bridge(
                     }
                 }
                 None => "ERR bad request\n".to_string(),
+            }
+        } else if let Some(product) = trimmed.strip_prefix("GAMELICENSE ") {
+            if product.len() == 12 && product.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let (client, tokens, product) = (client.clone(), tokens.clone(), product.to_string());
+                // Its own task, as for LICENSE: a panic inside xodus becomes an error for the game.
+                match tokio::spawn(async move { store_game_licence(&client, &tokens, &product).await }).await {
+                    Ok(Ok(licence)) => {
+                        eprintln!("[xbox-store] game licence from Microsoft: active={} trial={}", licence.active, licence.trial);
+                        licence.reply()
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("[xbox-store] no game licence answer: {e}");
+                        "ERR no game licence\n".to_string()
+                    }
+                    Err(_) => {
+                        eprintln!("[xbox-store] no game licence answer: the request broke off");
+                        "ERR no game licence\n".to_string()
+                    }
+                }
+            } else {
+                "ERR bad request\n".to_string()
             }
         } else if let Some(scope) = trimmed.strip_prefix("MSA ") {
             match (tokens.get_device_sts_token(), tokens.get_user_sts_token()) {
@@ -3498,6 +3610,24 @@ mod licence_token_tests {
         let ask = ["AAAAAAAAAAAA".to_string(), "9NGBVH72D0TQ".to_string()];
         assert_eq!(keep_listed(&ask, &serde_json::json!({"Products":[{"ProductId":"aaaaaaaaaaaa"}]})), ["AAAAAAAAAAAA"]);
         assert!(keep_listed(&ask, &serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_game_licence_names_the_installed_package() {
+        let sku = |id: &str, trial: bool, content: &str| {
+            serde_json::json!({"Sku":{"SkuId":id,"Properties":{"IsTrial":trial,"Packages":[{"ContentId":content}]}}})
+        };
+        let catalog = |skus: Vec<serde_json::Value>| serde_json::json!({"Products":[{"DisplaySkuAvailabilities":skus}]});
+        let p = "9P5786PJB9RP";
+        let both = catalog(vec![sku("0001", true, "other"), sku("0010", false, "ABC")]);
+        assert_eq!(sku_of_package(p, "abc", &both).unwrap(), ("9P5786PJB9RP/0010".to_string(), false));
+        assert_eq!(sku_of_package(p, "other", &both).unwrap(), ("9P5786PJB9RP/0001".to_string(), true));
+        assert!(sku_of_package(p, "missing", &both).is_err());
+        assert!(sku_of_package(p, "abc", &catalog(vec![sku("0001", true, "abc"), sku("0010", false, "abc")])).is_err());
+        assert!(sku_of_package(p, "abc", &serde_json::json!({})).is_err());
+        let yes = GameLicence { active: true, trial: false, sku: "9P5786PJB9RP/0010".into() };
+        assert_eq!(yes.reply(), "OK 1 0 9P5786PJB9RP/0010\n");
+        assert_eq!(GameLicence { active: false, trial: false, sku: p.into() }.reply(), "OK 0 0 9P5786PJB9RP\n");
     }
 
     #[test]

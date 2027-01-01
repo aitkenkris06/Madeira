@@ -27,6 +27,9 @@
  * there is no token the game gets an error, never an empty success. The rest of the Store answers as a Store that can't be
  * reached, and says in the log which part was asked for.
  *
+ * xbox-game-licence: Resident Evil Village asks for its own licence (XStoreQueryGameLicenseAsync) and closes without one. The
+ * answer is Microsoft's too (command GAMELICENSE), its no as well as its yes.
+ *
  * Which calls this game needs was learnt from Blockintosh (BedrockOnMacOS patches/gdk/0013) and icex/ferestre; written fresh. */
 
 #include "QueuedEvents.h"
@@ -132,6 +135,70 @@ HRESULT CALLBACK LicenceTokenProvider( XAsyncOp op, const XAsyncProviderData *da
             break;
         case XAsyncOp::Cleanup:
             delete text;
+            break;
+        default:
+            break;
+    }
+    return S_OK;
+}
+}
+
+namespace
+{
+const char kGameLicence = 0;
+
+/* The game's own product, from the launch. */
+bool GameProduct( std::string &product )
+{
+    char game[32] = {};
+    const DWORD len = GetEnvironmentVariableA( "MADEIRA_XBOX_PRODUCT_ID", game, sizeof( game ) );
+    if (len >= sizeof( game ) || !IsStoreId( game )) return false;
+    product = game;
+    return true;
+}
+
+/* "<active 0 or 1> <trial 0 or 1> <product or product/sku>"; anything else is no answer. */
+bool ParseGameLicence( const std::string &text, XStoreGameLicense &licence )
+{
+    licence = {};
+    const auto flag = []( char c ) { return c == '0' || c == '1'; };
+    if (text.size() < 5 || !flag( text[0] ) || text[1] != ' ' || !flag( text[2] ) || text[3] != ' ') return false;
+    const std::string sku = text.substr( 4 );
+    if (sku.size() >= sizeof( licence.skuStoreId ) || !IsStoreId( sku.substr( 0, 12 ).c_str() )) return false;
+    std::memcpy( licence.skuStoreId, sku.c_str(), sku.size() + 1 );
+    licence.isActive = text[0] == '1';
+    licence.isTrial = text[2] == '1';
+    licence.isTrialOwnedByThisUser = licence.isActive && licence.isTrial;
+    /* Microsoft's answer names no end date: the last day of the year 9999. */
+    licence.expirationDate = licence.isActive ? static_cast<time_t>(253402300799LL) : 0;
+    return true;
+}
+
+struct GameLicenceAsk
+{
+    std::string product;
+    XStoreGameLicense licence{};
+};
+
+HRESULT CALLBACK GameLicenceProvider( XAsyncOp op, const XAsyncProviderData *data )
+{
+    auto *ask = static_cast<GameLicenceAsk *>(data->context);
+    switch (op)
+    {
+        case XAsyncOp::DoWork:
+        {
+            std::string reply;
+            const bool got = MadeiraQueryXodusIpc( "GAMELICENSE " + ask->product, reply ) && ParseGameLicence( reply, ask->licence );
+            MadeiraXboxLog( "[xbox-store] game licence: %s", !got ? "no answer, the game gets an error" : ask->licence.isActive ? "active" : "not active" );
+            ::XAsyncComplete( data->async, got ? S_OK : E_GAMESTORE_NETWORK_ERROR, got ? sizeof( XStoreGameLicense ) : 0 );
+            break;
+        }
+        case XAsyncOp::GetResult:
+            if (data->bufferSize < sizeof( XStoreGameLicense )) return E_NOT_SUFFICIENT_BUFFER;
+            std::memcpy( data->buffer, &ask->licence, sizeof( XStoreGameLicense ) );
+            break;
+        case XAsyncOp::Cleanup:
+            delete ask;
             break;
         default:
             break;
@@ -251,8 +318,29 @@ public:
     HRESULT WINAPI XStoreCanAcquireLicenseForStoreIdResult( XAsyncBlock *async, XStoreCanAcquireLicenseResult *storeCanAcquireLicense ) override { return NotHere( "XStoreCanAcquireLicenseForStoreIdResult" ); }
     HRESULT WINAPI XStoreCanAcquireLicenseForPackageAsync( const XStoreContextHandle storeContextHandle, const char *packageIdentifier, XAsyncBlock *async ) override { return NotHere( "XStoreCanAcquireLicenseForPackageAsync" ); }
     HRESULT WINAPI XStoreCanAcquireLicenseForPackageResult( XAsyncBlock *async, XStoreCanAcquireLicenseResult *storeCanAcquireLicense ) override { return NotHere( "XStoreCanAcquireLicenseForPackageResult" ); }
-    HRESULT WINAPI XStoreQueryGameLicenseAsync( const XStoreContextHandle storeContextHandle, XAsyncBlock *async ) override { return NotHere( "XStoreQueryGameLicenseAsync" ); }
-    HRESULT WINAPI XStoreQueryGameLicenseResult( XAsyncBlock *async, XStoreGameLicense *license ) override { return NotHere( "XStoreQueryGameLicenseResult" ); }
+    HRESULT WINAPI XStoreQueryGameLicenseAsync( const XStoreContextHandle storeContextHandle, XAsyncBlock *async ) override
+    {
+        if (!async) return E_INVALIDARG;
+        LogOnce( "XStoreQueryGameLicenseAsync", "asking Microsoft rev=xbox-game-licence-1" );
+        auto *ask = new GameLicenceAsk;
+        if (!GameProduct( ask->product ))
+        {
+            delete ask;
+            return E_GAMESTORE_NETWORK_ERROR;
+        }
+        const HRESULT hr = ::XAsyncBegin( async, ask, &kGameLicence, "XStoreGameLicense", GameLicenceProvider );
+        if (FAILED( hr ))
+        {
+            delete ask;
+            return hr;
+        }
+        return ::XAsyncSchedule( async, 0 );
+    }
+    HRESULT WINAPI XStoreQueryGameLicenseResult( XAsyncBlock *async, XStoreGameLicense *license ) override
+    {
+        if (!async || !license) return E_INVALIDARG;
+        return ::XAsyncGetResult( async, &kGameLicence, sizeof( *license ), license, nullptr );
+    }
     HRESULT WINAPI XStoreQueryAddOnLicensesAsync( const XStoreContextHandle storeContextHandle, XAsyncBlock *async ) override { return Nothing( async, "XStoreQueryAddOnLicensesAsync" ); }
     HRESULT WINAPI XStoreQueryAddOnLicensesResultCount( XAsyncBlock *async, UINT32 *count ) override { return NothingCount( async, count ); }
     HRESULT WINAPI XStoreQueryAddOnLicensesResult( XAsyncBlock *async, UINT32 count, XStoreAddonLicense *addOnLicenses ) override { return !async ? E_INVALIDARG : count ? E_INVALIDARG : S_OK; }
